@@ -206,6 +206,29 @@ class ConfigStore:
             raise KeyError(key)
         return str(row["value"])
 
+    def get_many(self, keys: list[str] | tuple[str, ...]) -> dict[str, str]:
+        """Read several keys in one statement, i.e. one SQLite snapshot.
+
+        The business ingress needs the target and the root bundle from the
+        same save.  Two independent ``get`` calls could straddle a concurrent
+        save and mix generations; one ``SELECT`` cannot.
+        """
+
+        ordered = list(dict.fromkeys(keys))
+        if not ordered:
+            return {}
+        placeholders = ", ".join("?" for _ in ordered)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT key, value FROM config WHERE key IN ({placeholders})",
+                ordered,
+            ).fetchall()
+        found = {str(row["key"]): str(row["value"]) for row in rows}
+        missing = [key for key in ordered if key not in found]
+        if missing:
+            raise KeyError(missing[0])
+        return {key: found[key] for key in ordered}
+
     def set_many(
         self,
         values: Mapping[str, str],

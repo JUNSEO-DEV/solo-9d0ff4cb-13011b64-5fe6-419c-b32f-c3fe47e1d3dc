@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import ssl
 from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request
@@ -18,9 +20,16 @@ from .forwarding import (
 from .instance_lock import acquire_instance_lock
 from .trial import (
     BUSINESS_KEY,
+    BUSINESS_ROOTS_KEY,
     MANAGEMENT_KEY,
     TrialError,
     TrialManager,
+)
+from .trust import (
+    RootsError,
+    business_ssl_context,
+    describe_root_bundle,
+    system_ssl_context,
 )
 from .validation import (
     ValidationError,
@@ -48,6 +57,8 @@ DEFAULT_PRESETS = [
 ]
 
 ALL_PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+logger = logging.getLogger(__name__)
 
 
 def _float_env(name: str, default: float) -> float:
@@ -125,6 +136,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         {
             MANAGEMENT_KEY: management_default,
             BUSINESS_KEY: business_default,
+            # No private roots until the operator adds them.  Seeding the key
+            # means every stored config has both business values from day one.
+            BUSINESS_ROOTS_KEY: "",
         }
     )
     manager = TrialManager(
@@ -154,6 +168,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             error.http_status,
         )
 
+    @app.errorhandler(RootsError)
+    def _handle_roots_error(error: RootsError):
+        # Invalid bundle: nothing was written, the previous target + roots
+        # remain in effect.
+        return (
+            jsonify(
+                {
+                    "error": str(error),
+                    "code": "invalid_roots",
+                    "detail": "PEM 根包无效，业务入口目标与根包都保持原值",
+                }
+            ),
+            400,
+        )
+
     # ------------------------------------------------------------- panel / API
 
     @app.get("/")
@@ -167,10 +196,17 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     @app.get("/api/status")
     def status():
+        snapshot = manager.config_snapshot()
         return jsonify(
             {
                 "status": manager.status(),
-                "config": manager.config_snapshot(),
+                "config": snapshot,
+                # Summaries (subject + SHA-256) let the operator see which
+                # old/new CAs are actually trusted without exposing key
+                # material (there is none) or a giant textarea payload.
+                "business_roots": describe_root_bundle(
+                    snapshot["business_roots"]
+                ),
                 "presets": presets,
                 "limits": {
                     "deadline_min_seconds": manager.deadline_min_seconds,
@@ -218,8 +254,79 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         if not isinstance(payload, dict):
             raise ValidationError("请求体必须是 JSON 对象")
         target = validate_target_url(payload.get("target"))
-        result = manager.set_business_target(target)
+        try:
+            if "roots" in payload:
+                roots = payload.get("roots")
+                if roots is None:
+                    raise ValidationError(
+                        "PEM 根包必须是文本；清空私有根请传空字符串"
+                    )
+                if not isinstance(roots, str):
+                    raise ValidationError("PEM 根包必须是文本")
+                # Invalid roots raise RootsError -> 400, and neither value is
+                # written (validation happens before the transaction).
+                result = manager.set_business_config(
+                    target, roots, roots_provided=True
+                )
+            else:
+                # Legacy shape: target only.  The saved root bundle is
+                # untouched.
+                result = manager.set_business_target(target)
+        except (RootsError, ValidationError):
+            raise
+        except Exception:
+            # The store rolled back the transaction, so both business values
+            # still hold their previous values.
+            logger.exception("保存业务入口配置失败")
+            return (
+                jsonify(
+                    {
+                        "error": "保存失败，业务入口目标与根包都保持原值",
+                        "code": "save_failed",
+                    }
+                ),
+                500,
+            )
         return jsonify({"result": result, "status": manager.status()})
+
+    @app.get("/api/business/probe")
+    def business_probe():
+        """Send one GET through the saved business route, for "试发".
+
+        This uses exactly the pair a real ``/app`` request would use, read in
+        one snapshot, so the panel shows what the ingress actually does with
+        the saved target and PEM roots.  It does not change or confirm any
+        configuration.
+        """
+
+        path = validate_probe_path(request.args.get("path"))
+        target, roots_pem = manager.business_route()
+        url = build_upstream_url(target, path)
+        try:
+            ssl_context = business_ssl_context(roots_pem)
+        except (ssl.SSLError, ValueError, RootsError) as exc:
+            return (
+                jsonify(
+                    {
+                        "error": "invalid_stored_roots",
+                        "detail": f"已保存的 PEM 根包无法加载：{exc}",
+                    }
+                ),
+                502,
+            )
+        upstream = request_upstream(
+            url,
+            method="GET",
+            timeout=float(app.config["PROBE_TIMEOUT_SECONDS"]),
+            ssl_context=ssl_context,
+        )
+        return jsonify(
+            {
+                "probe": upstream.public(),
+                "target": target,
+                "roots_count": describe_root_bundle(roots_pem)["count"],
+            }
+        )
 
     # The only probe route that counts: it is bound to one live trial id and
     # forwards through this gateway to that trial's candidate.  A direct call
@@ -237,29 +344,65 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     # ---------------------------------------------------------- HTTP gateway
 
-    def _proxy(target: str, path: str, *, route: str, trial_id: str | None):
+    def _proxy(
+        target: str,
+        path: str,
+        *,
+        route: str,
+        trial_id: str | None,
+        business_roots_pem: str | None = None,
+    ):
         query = request.query_string.decode("latin-1")
         url = build_upstream_url(target, path, query)
         body = request.get_data() if request.method not in ("GET", "HEAD") else None
+        # Management traffic and trial probes trust only the system store.
+        # Business traffic trusts system roots plus the saved bundle.  The
+        # context is chosen from the roots text read in the same snapshot as
+        # the target, so a save cannot split one request across generations.
+        if business_roots_pem is None:
+            ssl_context = system_ssl_context()
+        else:
+            try:
+                ssl_context = business_ssl_context(business_roots_pem)
+            except (ssl.SSLError, ValueError, RootsError) as exc:
+                # A stored bundle that no longer parses (for example a
+                # hand-edited database) must fail closed, not fall back to
+                # system-only trust.
+                logger.exception("已保存的 PEM 根包无法加载")
+                return (
+                    jsonify(
+                        {
+                            "error": "invalid_stored_roots",
+                            "target": target,
+                            "detail": f"已保存的 PEM 根包无法加载：{exc}",
+                        }
+                    ),
+                    502,
+                )
         upstream = request_upstream(
             url,
             method=request.method,
             headers=request_headers_for_forwarding(request.headers),
             body=body or None,
             timeout=float(app.config["FORWARD_TIMEOUT_SECONDS"]),
+            ssl_context=ssl_context,
         )
         if upstream.error:
-            return (
-                jsonify(
-                    {
-                        "error": "upstream_unreachable",
-                        "target": target,
-                        "url": url,
-                        "detail": upstream.error,
-                    }
-                ),
-                502,
-            )
+            tls_failure = upstream.error_kind in {"tls_verify", "tls_handshake"}
+            payload: dict[str, Any] = {
+                "error": "upstream_tls_error" if tls_failure
+                else "upstream_unreachable",
+                "error_kind": upstream.error_kind,
+                "target": target,
+                "url": url,
+                "detail": upstream.error,
+            }
+            if upstream.error_kind == "tls_verify":
+                payload["hint"] = (
+                    "上游证书链或主机名校验失败；请确认业务入口 PEM 根包"
+                    "同时包含新旧 CA，且目标主机名与证书 SAN 一致"
+                )
+            return jsonify(payload), 502
         headers: list[tuple[str, str]] = []
         for key, value in upstream.headers:
             if key.lower() in HOP_BY_HOP_HEADERS or key.lower() in {
@@ -291,8 +434,16 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     @app.route("/app/", defaults={"path": ""}, methods=ALL_PROXY_METHODS)
     @app.route("/app/<path:path>", methods=ALL_PROXY_METHODS)
     def business_proxy(path: str):
-        target = manager.business_target()
-        return _proxy(target, path, route="business", trial_id=None)
+        # One snapshot for target + roots; a later save does not affect this
+        # request, and this request does not hold up the save.
+        target, roots_pem = manager.business_route()
+        return _proxy(
+            target,
+            path,
+            route="business",
+            trial_id=None,
+            business_roots_pem=roots_pem,
+        )
 
     return app
 

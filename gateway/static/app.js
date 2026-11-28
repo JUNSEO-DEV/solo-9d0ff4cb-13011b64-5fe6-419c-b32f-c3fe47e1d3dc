@@ -31,6 +31,18 @@ const els = {
   businessForm: document.getElementById("business-form"),
   businessInput: document.getElementById("business-input"),
   businessBtn: document.getElementById("business-btn"),
+  rootsInput: document.getElementById("roots-input"),
+  rootsPill: document.getElementById("roots-pill"),
+  rootsSummary: document.getElementById("roots-summary"),
+  rootsDetail: document.getElementById("roots-detail"),
+  rootsClearBtn: document.getElementById("roots-clear-btn"),
+  rootsReloadBtn: document.getElementById("roots-reload-btn"),
+  businessProbePath: document.getElementById("business-probe-path"),
+  businessProbeBtn: document.getElementById("business-probe-btn"),
+  businessProbeResult: document.getElementById("business-probe-result"),
+  businessProbePill: document.getElementById("business-probe-pill"),
+  businessProbeSummary: document.getElementById("business-probe-summary"),
+  businessProbeBody: document.getElementById("business-probe-body"),
   businessDuringTrial: document.getElementById("business-during-trial"),
   historyBody: document.getElementById("history-body"),
   toast: document.getElementById("toast"),
@@ -42,6 +54,10 @@ const state = {
   ticker: null,
   trialStartedAt: 0,
   trialDeadlineMs: 0,
+  // Guard against the 2-second poll overwriting unsaved edits whose field is
+  // no longer focused (for example right after pasting a long PEM bundle).
+  businessDirty: false,
+  rootsDirty: false,
 };
 
 // ----------------------------------------------------------------- helpers
@@ -75,6 +91,9 @@ function setBusy(flag) {
   els.probeBtn.disabled = flag;
   els.cancelBtn.disabled = flag;
   els.businessBtn.disabled = flag;
+  els.rootsClearBtn.disabled = flag;
+  els.rootsReloadBtn.disabled = flag;
+  els.businessProbeBtn.disabled = flag;
   if (flag) els.confirmBtn.disabled = true;
 }
 
@@ -131,8 +150,16 @@ function renderHistory(history) {
       } catch (_) { /* keep raw detail */ }
     } else if (row.event === "initialized") {
       detail = row.detail;
+    } else if (row.event === "business_config_updated") {
+      try {
+        const parsed = JSON.parse(row.new_value || "{}");
+        const roots = parsed.business_roots || "";
+        const count = (roots.match(/BEGIN CERTIFICATE/g) || []).length;
+        detail = `→ ${parsed.business_target || "—"} · 私有根 ${count} 个`;
+      } catch (_) { /* keep raw detail */ }
     } else if (row.event === "business_target_updated" && row.new_value) {
-      detail = `→ ${row.new_value}`;
+      const parsed = (() => { try { return JSON.parse(row.new_value); } catch (_) { return null; } })();
+      detail = `→ ${(parsed && parsed.business_target) || row.new_value}（根包保留）`;
     }
     return `<tr>
       <td>${escapeHtml(fmtTime(row.created_at))}</td>
@@ -152,9 +179,37 @@ function renderProbe(probe) {
   els.probeOkPill.className = `pill ${probe.ok ? "pill-ok" : "pill-bad"}`;
   els.probeOkPill.textContent = probe.ok ? (probe.counts_for_confirmation ? "成功" : "成功但未计入") : "失败";
   const latency = probe.latency_ms !== undefined ? `${Number(probe.latency_ms).toFixed(1)} ms` : "";
-  const target = `${probe.url || ""} · HTTP ${probe.status ?? "—"} · ${latency}`;
-  els.probeSummary.textContent = probe.reason ? `${target} · ${probe.reason}` : target;
+  const kind = probe.error_kind === "tls_verify" ? " · TLS 校验失败"
+    : (probe.error_kind === "tls_handshake" ? " · TLS 握手失败" : "");
+  const target = `${probe.url || ""} · HTTP ${probe.status ?? "—"} · ${latency}${kind}`;
+  const note = probe.error_kind === "tls_verify"
+    ? "试改探测只用系统根，业务根包不会为管理入口放宽校验。"
+    : "";
+  const summary = probe.reason || note;
+  els.probeSummary.textContent = summary ? `${target} · ${summary}` : target;
   els.probeBody.textContent = probe.body_preview || (probe.error ? `错误：${probe.error}` : "（无响应体）");
+}
+
+function renderRoots(roots) {
+  const count = roots?.count || 0;
+  els.rootsPill.className = `pill ${count > 0 ? "pill-ok" : "pill-idle"}`;
+  els.rootsPill.textContent = count > 0 ? `私有根 ${count} 个` : "仅系统根";
+  if (roots?.error) {
+    els.rootsSummary.textContent = `已保存的根包无法解析：${roots.error}`;
+  } else if (count > 0) {
+    els.rootsSummary.textContent =
+      "已保存：" + roots.certificates.map((c) => c.subject).join("；");
+  } else {
+    els.rootsSummary.textContent = "已保存的正文为空，/app 只使用系统根。";
+  }
+  els.rootsDetail.hidden = !(count > 0 || roots?.error);
+  if (roots?.error) {
+    els.rootsDetail.innerHTML = `<div class="roots-error">${escapeHtml(roots.error)}</div>`;
+  } else if (count > 0) {
+    els.rootsDetail.innerHTML = "<ul>" + roots.certificates.map((c) =>
+      `<li>${escapeHtml(c.subject)} · SHA-256 <code>${escapeHtml(c.sha256)}</code></li>`
+    ).join("") + "</ul>";
+  }
 }
 
 function applyStatus(status) {
@@ -231,9 +286,13 @@ async function refresh() {
     const payload = await api("/api/status");
     state.snapshot = payload;
     els.businessTarget.textContent = payload.config.business_target;
-    if (document.activeElement !== els.businessInput) {
+    if (!state.businessDirty && document.activeElement !== els.businessInput) {
       els.businessInput.value = payload.config.business_target;
     }
+    if (!state.rootsDirty && document.activeElement !== els.rootsInput) {
+      els.rootsInput.value = payload.config.business_roots || "";
+    }
+    renderRoots(payload.business_roots);
     if (els.limitsHint.textContent === "") {
       const limits = payload.limits;
       els.deadlineInput.min = limits.deadline_min_seconds;
@@ -347,24 +406,99 @@ els.cancelBtn.addEventListener("click", async () => {
   }
 });
 
+els.businessInput.addEventListener("input", () => { state.businessDirty = true; });
+els.rootsInput.addEventListener("input", () => { state.rootsDirty = true; });
+
 els.businessForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const target = els.businessInput.value.trim();
   if (!target) { toast("请填写业务入口目标", "err"); return; }
   setBusy(true);
   try {
+    // The form always sends both fields: target and roots are saved in one
+    // transaction, so a /app request can never pair the new target with the
+    // old roots.  An empty textarea means "system roots only".
     const payload = await api("/api/config/business", {
       method: "POST",
-      body: JSON.stringify({ target }),
+      body: JSON.stringify({ target, roots: els.rootsInput.value }),
     });
+    // The save succeeded; let the next poll mirror the canonical stored text.
+    state.businessDirty = false;
+    state.rootsDirty = false;
     const during = payload.result.during_trial;
-    toast(during ? "业务入口已保存（试改进行中，不受管理回退影响）" : "业务入口已保存");
+    const count = payload.result.roots_updated
+      ? (payload.result.business_roots.match(/BEGIN CERTIFICATE/g) || []).length
+      : null;
+    const saved = count === null
+      ? "业务入口已保存"
+      : `业务入口与根包已保存（私有根 ${count} 个${count === 0 ? "，仅系统根" : ""}）`;
+    toast(during ? `${saved}（试改进行中，不受管理回退影响）` : saved);
     await refresh();
   } catch (error) {
+    // Invalid roots or a failed save: both values keep their old values.
+    // Keep the operator's input so it can be corrected without repasting.
     toast(error.message, "err");
   } finally {
     setBusy(false);
     await refresh();
+  }
+});
+
+els.rootsClearBtn.addEventListener("click", () => {
+  els.rootsInput.value = "";
+  state.rootsDirty = true;
+  els.rootsInput.focus();
+  toast("已清空输入框；点“保存目标与根包”后才会真正清空私有根");
+});
+
+els.rootsReloadBtn.addEventListener("click", async () => {
+  try {
+    const payload = await api("/api/status");
+    els.rootsInput.value = payload.config.business_roots || "";
+    state.rootsDirty = false;
+    renderRoots(payload.business_roots);
+    toast("已重新载入保存的根包");
+  } catch (error) {
+    toast(error.message, "err");
+  }
+});
+
+function renderBusinessProbe(payload) {
+  const probe = payload.probe;
+  els.businessProbeResult.hidden = false;
+  els.businessProbePill.className = `pill ${probe.ok ? "pill-ok" : "pill-bad"}`;
+  els.businessProbePill.textContent = probe.ok ? "成功" : (probe.error_kind ? "校验失败" : "失败");
+  const pieces = [
+    probe.url,
+    `HTTP ${probe.status ?? "—"}`,
+    `${Number(probe.latency_ms).toFixed(1)} ms`,
+    `私有根 ${payload.roots_count} 个`,
+  ];
+  if (probe.error_kind === "tls_verify") pieces.push("TLS 证书链/主机名校验失败");
+  else if (probe.error_kind === "tls_handshake") pieces.push("TLS 握手失败");
+  else if (probe.error) pieces.push("连接失败");
+  els.businessProbeSummary.textContent = pieces.join(" · ");
+  els.businessProbeBody.textContent =
+    probe.body_preview || (probe.error ? `错误：${probe.error}` : "（无响应体）");
+}
+
+els.businessProbeBtn.addEventListener("click", async () => {
+  const path = els.businessProbePath.value.trim() || "/";
+  setBusy(true);
+  try {
+    const payload = await api(`/api/business/probe?path=${encodeURIComponent(path)}`);
+    renderBusinessProbe(payload);
+    if (payload.probe.ok) {
+      toast("试发成功：已保存的目标与根包可正常访问上游");
+    } else if (payload.probe.error_kind === "tls_verify") {
+      toast("试发失败：证书链或主机名校验未通过", "err");
+    } else {
+      toast("试发失败：上游不可达或返回异常", "err");
+    }
+  } catch (error) {
+    toast(error.message, "err");
+  } finally {
+    setBusy(false);
   }
 });
 

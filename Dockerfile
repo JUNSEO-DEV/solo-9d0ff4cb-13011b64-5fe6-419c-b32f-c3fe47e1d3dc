@@ -12,6 +12,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY gateway ./gateway
 COPY mocks ./mocks
 COPY wsgi.py ./
+# Demo-only old/new CA and server certificates for the compose rotation
+# scenario.  A real deployment mounts its own roots through the panel instead.
+COPY certs ./certs
 
 RUN useradd --system --uid 10001 --create-home gateway \
     && mkdir -p /data \

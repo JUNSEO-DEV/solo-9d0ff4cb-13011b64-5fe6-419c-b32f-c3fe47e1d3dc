@@ -2,6 +2,10 @@
 
 Role is chosen by container hostname (mock-normal / mock-slow /
 mock-unreachable) or by the MOCK_MODE environment variable.
+
+Setting TLS_CERT / TLS_KEY makes it serve HTTPS instead of HTTP, which is how
+the compose demo runs the same upstream under an old-CA certificate and a
+new-CA certificate.
 """
 
 from __future__ import annotations
@@ -9,11 +13,19 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import sys
 import time
 from http import server
 
 MODE = os.environ.get("MOCK_MODE") or socket.gethostname().split(".")[0]
+TLS_CERT = os.environ.get("TLS_CERT") or ""
+TLS_KEY = os.environ.get("TLS_KEY") or ""
+# Any mode can be made slow, which is how the TLS demo upstream reproduces a
+# request that is still in flight while the operator saves a new config.
+SLOW_SECONDS = float(
+    os.environ.get("MOCK_SLOW_SECONDS") or ("5" if MODE == "mock-slow" else "0")
+)
 
 
 class Handler(server.BaseHTTPRequestHandler):
@@ -37,8 +49,8 @@ class Handler(server.BaseHTTPRequestHandler):
             # Name resolves, nothing listens on that port.
             self._respond(502, b'{"mock":"unreachable"}', "application/json")
             return
-        if MODE == "mock-slow":
-            time.sleep(float(os.environ.get("MOCK_SLOW_SECONDS", "5")))
+        if SLOW_SECONDS > 0:
+            time.sleep(SLOW_SECONDS)
         payload = json.dumps(
             {
                 "mock": MODE,
@@ -64,4 +76,10 @@ class Handler(server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
-    server.ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    httpd = server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    if TLS_CERT and TLS_KEY:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(TLS_CERT, TLS_KEY)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        sys.stderr.write(f"{MODE} - serving HTTPS on :{port} with {TLS_CERT}\n")
+    httpd.serve_forever()

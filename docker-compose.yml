@@ -8,7 +8,7 @@ services:
     environment:
       GATEWAY_DB: /data/gateway.db
       DEFAULT_MANAGEMENT_TARGET: ${DEFAULT_MANAGEMENT_TARGET:-http://mock-normal:8080}
-      DEFAULT_BUSINESS_TARGET: ${DEFAULT_BUSINESS_TARGET:-http://mock-normal:8080}
+      DEFAULT_BUSINESS_TARGET: ${DEFAULT_BUSINESS_TARGET:-https://mock-tls-old:8443}
       DEADLINE_MIN_SECONDS: ${DEADLINE_MIN_SECONDS:-5}
       DEADLINE_MAX_SECONDS: ${DEADLINE_MAX_SECONDS:-300}
       PROBE_TIMEOUT_SECONDS: ${PROBE_TIMEOUT_SECONDS:-10}
@@ -18,6 +18,8 @@ services:
     depends_on:
       - mock-normal
       - mock-slow
+      - mock-tls-old
+      - mock-tls-new
     restart: unless-stopped
     healthcheck:
       test:
@@ -63,6 +65,37 @@ services:
       PORT: "8081"
     expose:
       - "8080"
+    restart: unless-stopped
+
+  # Two HTTPS upstreams for the certificate-rotation demo.  Both certificates
+  # carry SANs for both service names, so the failure mode exercised by the
+  # panel is the CA chain, not a hostname mismatch.
+  mock-tls-old:
+    build: .
+    image: mgmt-gateway-trial:local
+    container_name: mock-tls-old
+    command: ["python", "mocks/app.py"]
+    environment:
+      MOCK_MODE: mock-tls-old
+      PORT: "8443"
+      TLS_CERT: /srv/certs/old-server.pem
+      TLS_KEY: /srv/certs/old-server.key
+    expose:
+      - "8443"
+    restart: unless-stopped
+
+  mock-tls-new:
+    build: .
+    image: mgmt-gateway-trial:local
+    container_name: mock-tls-new
+    command: ["python", "mocks/app.py"]
+    environment:
+      MOCK_MODE: mock-tls-new
+      PORT: "8443"
+      TLS_CERT: /srv/certs/new-server.pem
+      TLS_KEY: /srv/certs/new-server.key
+    expose:
+      - "8443"
     restart: unless-stopped
 
 volumes:

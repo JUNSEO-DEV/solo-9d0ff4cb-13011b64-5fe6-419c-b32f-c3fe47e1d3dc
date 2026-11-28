@@ -114,12 +114,51 @@
         <label class="field">
           <span>业务入口目标</span>
           <input type="url" id="business-input" name="business"
-                 placeholder="http://mock-normal:8080" required
+                 placeholder="https://internal.example:8443" required
                  autocomplete="off" spellcheck="false">
         </label>
-        <button type="submit" class="btn btn-secondary" id="business-btn">保存业务入口</button>
+        <label class="field">
+          <span>业务入口 PEM 根包（可同时粘贴新旧 CA；留空则只用系统根）</span>
+          <textarea id="roots-input" name="roots" rows="7" spellcheck="false"
+                    autocomplete="off"
+                    placeholder="-----BEGIN CERTIFICATE-----&#10;...旧 CA...&#10;-----END CERTIFICATE-----&#10;-----BEGIN CERTIFICATE-----&#10;...新 CA...&#10;-----END CERTIFICATE-----"></textarea>
+        </label>
+        <div class="roots-state" id="roots-state">
+          <span class="pill pill-idle" id="roots-pill">未加载</span>
+          <span class="hint-inline" id="roots-summary"></span>
+        </div>
+        <div class="actions-inline">
+          <button type="submit" class="btn btn-secondary" id="business-btn">保存目标与根包</button>
+          <button type="button" class="btn btn-ghost" id="roots-clear-btn">清空私有根</button>
+          <button type="button" class="btn btn-ghost" id="roots-reload-btn">重新载入已保存值</button>
+        </div>
       </form>
+      <p class="hint">
+        <code>/app</code> 用系统根 + 这里保存的根包校验上游 HTTPS 的证书链与主机名，失败返回 502。
+        管理入口与试改探测只用系统根，不读取这里的根包。目标与根包可一起保存；只改目标时根包保留。
+      </p>
+      <div class="roots-detail" id="roots-detail" hidden></div>
       <p class="hint" id="business-during-trial" hidden></p>
+
+      <div class="probe-box">
+        <h3>试发（按已保存的目标与根包发一笔 GET）</h3>
+        <div class="probe-row">
+          <input type="text" id="business-probe-path" value="/"
+                 placeholder="/health" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-secondary" id="business-probe-btn">试发</button>
+        </div>
+        <p class="hint">
+          使用与真实 <code>/app</code> 请求相同的目标和根包快照，只观察，不修改配置。
+          先保存再试发，才能看到新配置的结果。
+        </p>
+        <div class="probe-result" id="business-probe-result" hidden>
+          <div class="probe-status-line">
+            <span class="pill" id="business-probe-pill"></span>
+            <span id="business-probe-summary"></span>
+          </div>
+          <pre id="business-probe-body"></pre>
+        </div>
+      </div>
     </section>
 
     <section class="card history-card">

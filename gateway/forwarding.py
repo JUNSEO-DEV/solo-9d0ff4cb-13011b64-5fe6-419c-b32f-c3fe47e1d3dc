@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +37,10 @@ class UpstreamResponse:
     body: bytes = b""
     latency_ms: float = 0.0
     error: str | None = None
+    # ``"tls_verify"``: certificate chain or hostname verification failed.
+    # ``"tls_handshake"``: TLS failed for another reason (protocol, cipher).
+    # ``"network"``: the connection itself failed.
+    error_kind: str | None = None
 
     def header(self, name: str) -> str | None:
         lowered = name.lower()
@@ -65,6 +70,7 @@ class UpstreamResponse:
             "ok": self.ok,
             "latency_ms": round(self.latency_ms, 1),
             "error": self.error,
+            "error_kind": self.error_kind,
             "body_preview": self.body_text(),
             "content_type": self.header("Content-Type"),
         }
@@ -86,6 +92,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
+def _quiet_https_handler(context: ssl.SSLContext) -> urllib.request.HTTPSHandler:
+    # urllib normally calls context.wrap_socket with server_hostname, which is
+    # what makes hostname verification happen.  Do not pass check_hostname as
+    # an opener argument: it would override the per-context setting.
+    return urllib.request.HTTPSHandler(context=context)
+
+
+def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirector:
+    if context is None:
+        return _OPENER
+    # Building an opener is cheap; the SSLContext (the expensive parse) is the
+    # object cached in ``gateway.trust``.  A fresh opener per request avoids
+    # sharing mutable handler state across threads.
+    return urllib.request.build_opener(
+        _NoRedirectHandler, _quiet_https_handler(context)
+    )
+
+
 def request_upstream(
     url: str,
     *,
@@ -93,8 +117,16 @@ def request_upstream(
     headers: Mapping[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> UpstreamResponse:
-    """Perform one HTTP request and always return a structured result."""
+    """Perform one HTTP request and always return a structured result.
+
+    ``ssl_context`` is used for ``https`` URLs.  Pass a context built from the
+    system store (plus, for business traffic, the operator's PEM roots); the
+    default ``None`` uses urllib's own system-trust default.  Certificate or
+    hostname failures are reported as ``error_kind="tls_verify"`` rather than
+    being mistaken for a network outage.
+    """
 
     started = time.perf_counter()
     response = UpstreamResponse(url=url)
@@ -105,7 +137,7 @@ def request_upstream(
         method=method.upper(),
     )
     try:
-        with _OPENER.open(request, timeout=timeout) as upstream:
+        with _build_opener(ssl_context).open(request, timeout=timeout) as upstream:
             response.status = int(upstream.status)
             response.headers = [
                 (str(key), str(value)) for key, value in upstream.headers.items()
@@ -124,7 +156,20 @@ def request_upstream(
             response.body = b""
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", None) or str(exc)
-        response.error = str(reason)
+        if isinstance(reason, ssl.SSLCertVerificationError) or isinstance(
+            exc, ssl.SSLCertVerificationError
+        ):
+            response.error_kind = "tls_verify"
+            response.error = (
+                "TLS 证书链或主机名校验失败："
+                f"{getattr(reason, 'verify_message', reason)}"
+            )
+        elif isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError):
+            response.error_kind = "tls_handshake"
+            response.error = f"TLS 握手失败：{reason}"
+        else:
+            response.error_kind = "network"
+            response.error = str(reason)
     finally:
         response.latency_ms = (time.perf_counter() - started) * 1000.0
     return response

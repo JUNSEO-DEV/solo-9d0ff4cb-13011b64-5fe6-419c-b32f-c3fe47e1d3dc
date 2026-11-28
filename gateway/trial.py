@@ -25,11 +25,16 @@ from dataclasses import dataclass
 
 from .config_store import ConfigStore
 from .forwarding import build_upstream_url, request_upstream
+from .trust import normalize_root_bundle, system_ssl_context
 
 logger = logging.getLogger(__name__)
 
 MANAGEMENT_KEY = "management_target"
 BUSINESS_KEY = "business_target"
+# PEM bundle of extra roots trusted by the business ingress only.  Empty
+# means "system roots only".  It is always saved in the same transaction as
+# BUSINESS_KEY so a request can never pair a new target with old roots.
+BUSINESS_ROOTS_KEY = "business_roots"
 
 
 class TrialError(Exception):
@@ -68,6 +73,7 @@ class ProbeRecord:
     ok: bool
     latency_ms: float
     error: str | None
+    error_kind: str | None
     counts_for_confirmation: bool
     reason: str | None
     body_preview: str
@@ -86,6 +92,7 @@ class ProbeRecord:
             "ok": self.ok,
             "latency_ms": round(self.latency_ms, 1),
             "error": self.error,
+            "error_kind": self.error_kind,
             "counts_for_confirmation": self.counts_for_confirmation,
             "reason": self.reason,
             "body_preview": self.body_preview,
@@ -153,6 +160,18 @@ class TrialManager:
     def business_target(self) -> str:
         return self.store.get(BUSINESS_KEY)
 
+    def business_route(self) -> tuple[str, str]:
+        """Return (target, roots_pem) from one database snapshot.
+
+        Both values are read in a single SQLite statement, so one ``/app``
+        request can never observe a target from save N and roots from save
+        N-1.  A request that started before a save keeps the pair it read;
+        the save itself does not wait for in-flight requests.
+        """
+
+        values = self.store.get_many([BUSINESS_KEY, BUSINESS_ROOTS_KEY])
+        return values[BUSINESS_KEY], values[BUSINESS_ROOTS_KEY]
+
     def effective_management_target(self) -> tuple[str, bool]:
         """Return (target, is_trial_candidate), expiring a stale trial first."""
 
@@ -212,9 +231,13 @@ class TrialManager:
     def config_snapshot(self) -> dict:
         with self._lock:
             self._expire_locked(time.monotonic())
+            values = self.store.get_many(
+                [MANAGEMENT_KEY, BUSINESS_KEY, BUSINESS_ROOTS_KEY]
+            )
             return {
-                "management_target": self.store.get(MANAGEMENT_KEY),
-                "business_target": self.store.get(BUSINESS_KEY),
+                "management_target": values[MANAGEMENT_KEY],
+                "business_target": values[BUSINESS_KEY],
+                "business_roots": values[BUSINESS_ROOTS_KEY],
             }
 
     def _confirmation_readiness_locked(
@@ -379,6 +402,10 @@ class TrialManager:
                 url,
                 method="GET",
                 timeout=self.probe_timeout_seconds,
+                # Trial probes are management traffic: system roots only.
+                # The business root bundle must never authorize a management
+                # candidate.
+                ssl_context=system_ssl_context(),
             )
             finished_mono = time.monotonic()
             finished_wall = time.time()
@@ -427,6 +454,7 @@ class TrialManager:
                 ok=response.ok,
                 latency_ms=response.latency_ms,
                 error=response.error,
+                error_kind=response.error_kind,
                 counts_for_confirmation=counts,
                 reason=reason,
                 body_preview=response.body_text(limit=2000),
@@ -455,6 +483,7 @@ class TrialManager:
                             "status": response.status,
                             "latency_ms": round(response.latency_ms, 1),
                             "error": response.error,
+                            "error_kind": response.error_kind,
                             "counts_for_confirmation": counts,
                             "reason": reason,
                         },
@@ -568,22 +597,64 @@ class TrialManager:
 
     # --------------------------------------------------------------- business
 
-    def set_business_target(self, target: str) -> dict:
+    def set_business_config(
+        self,
+        target: str,
+        roots_pem: str | None = None,
+        *,
+        roots_provided: bool = False,
+    ) -> dict:
+        """Save the business target and, optionally, its private root bundle.
+
+        When ``roots_provided`` is false the stored bundle is kept as-is (the
+        legacy endpoint changes only the target).  The target and the bundle
+        are validated before anything is written, then persisted in one
+        transaction; if the bundle is invalid or the write fails, neither
+        value changes.
+        """
+
         with self._lock:
             self._expire_locked(time.monotonic())
             trial = self._trial
-            detail = "业务入口目标更新"
+            values: dict[str, str] = {BUSINESS_KEY: target}
+            if roots_provided:
+                # normalize_root_bundle raises RootsError before any write.
+                values[BUSINESS_ROOTS_KEY] = normalize_root_bundle(
+                    "" if roots_pem is None else roots_pem
+                )
+            detail = (
+                "业务入口目标与 PEM 根包更新"
+                if roots_provided
+                else "业务入口目标更新（保留原有 PEM 根包）"
+            )
             if trial is not None:
                 detail += f"（管理试改 {trial.id} 进行中；业务配置独立保存）"
-            self.store.set_many(
-                {BUSINESS_KEY: target},
-                event="business_target_updated",
-                target_key=BUSINESS_KEY,
-                detail=detail,
-            )
+            try:
+                self.store.set_many(
+                    values,
+                    event="business_config_updated" if roots_provided
+                    else "business_target_updated",
+                    target_key=BUSINESS_KEY,
+                    detail=detail,
+                )
+            except Exception:
+                # The store already rolled back.  Re-raise so the caller can
+                # report a failed save; nothing was changed.
+                logger.exception("保存业务入口配置失败")
+                raise
+            # Read back through one snapshot so the response matches what a
+            # subsequent /app request will see.
+            saved = self.store.get_many([BUSINESS_KEY, BUSINESS_ROOTS_KEY])
             return {
-                "business_target": self.store.get(BUSINESS_KEY),
+                "business_target": saved[BUSINESS_KEY],
+                "business_roots": saved[BUSINESS_ROOTS_KEY],
                 "management_target": self.store.get(MANAGEMENT_KEY),
+                "roots_updated": roots_provided,
                 "during_trial": trial is not None,
                 "trial_id": trial.id if trial is not None else None,
             }
+
+    def set_business_target(self, target: str) -> dict:
+        """Legacy endpoint: change the target, keep the saved root bundle."""
+
+        return self.set_business_config(target, roots_provided=False)
